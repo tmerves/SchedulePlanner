@@ -391,7 +391,7 @@ def render_clickable_calendar(schedule: Schedule, color_map: Dict[str, str], cha
     fig = create_schedule_calendar(schedule, course_colors=color_map, dark=dark)
     event = st.plotly_chart(
         fig,
-        use_container_width=True,
+        width="stretch",
         theme=None,  # our own palette is authoritative; Streamlit's theme must not restyle it
         key=f"{chart_id}_{nonce}_{'dark' if dark else 'light'}",
         on_select="rerun",
@@ -444,7 +444,7 @@ st.sidebar.caption("University at Albany Schedule Generator")
 with st.sidebar.expander("🔗 Session & Unique URL", expanded=False):
     st.write(f"**Session ID:** `{current_session_id}`")
     st.caption("Your courses and schedules are tied to this URL session. Bookmark to return, but sessions are deleted after 3 days of inactivity.")
-    if st.button("🆕 Start Fresh Session", use_container_width=True, key="btn_fresh_session"):
+    if st.button("🆕 Start Fresh Session", width="stretch", key="btn_fresh_session"):
         new_sid = generate_session_id()
         st.query_params["session_id"] = new_sid
         st.rerun()
@@ -502,7 +502,7 @@ else:
     selected_subject_codes = []
 
 # Fetch Catalog Action
-if st.sidebar.button("📥 Fetch Course Catalog", type="primary", use_container_width=True, disabled=not selected_term_code):
+if st.sidebar.button("📥 Fetch Course Catalog", type="primary", width="stretch", disabled=not selected_term_code):
     if not selected_subject_codes:
         st.sidebar.warning("Please select at least one subject first.")
     else:
@@ -547,7 +547,7 @@ st.sidebar.markdown("---")
 st.sidebar.subheader(f"📋 Selected Courses for {display_sem_name} ({len(manager.selected_courses)})")
 
 if manager.selected_courses:
-    if st.sidebar.button(f"Clear All ({display_sem_name})", use_container_width=True):
+    if st.sidebar.button(f"Clear All ({display_sem_name})", width="stretch"):
         manager.clear_courses()
         save_state()
         st.rerun()
@@ -767,7 +767,7 @@ with tab_viewer:
                 # Navigation and Action Toolbar
                 nav_prev, nav_info, nav_next, nav_save = st.columns([1, 2, 1, 2])
                 
-                if nav_prev.button("⬅️ Previous", disabled=(current_idx <= 0), use_container_width=True, key="btn_schedule_prev"):
+                if nav_prev.button("⬅️ Previous", disabled=(current_idx <= 0), width="stretch", key="btn_schedule_prev"):
                     st.session_state.schedule_idx = max(0, current_idx - 1)
                     st.rerun()
 
@@ -776,7 +776,7 @@ with tab_viewer:
                     unsafe_allow_html=True
                 )
 
-                if nav_next.button("Next ➡️", disabled=(current_idx >= total_schedules - 1), use_container_width=True, key="btn_schedule_next"):
+                if nav_next.button("Next ➡️", disabled=(current_idx >= total_schedules - 1), width="stretch", key="btn_schedule_next"):
                     st.session_state.schedule_idx = min(total_schedules - 1, current_idx + 1)
                     st.rerun()
 
@@ -788,13 +788,13 @@ with tab_viewer:
                 already_saved = any({s.section_id for s in saved.sections} == curr_sec_ids for saved in saved_list)
 
                 if already_saved:
-                    nav_save.button("⭐ Bookmarked", disabled=True, use_container_width=True, key="btn_bookmark_disabled")
+                    nav_save.button("⭐ Bookmarked", disabled=True, width="stretch", key="btn_bookmark_disabled")
                 else:
                     can_save = len(saved_list) < manager.MAX_SAVED_SCHEDULES
                     if nav_save.button(
                         "💾 Bookmark Schedule",
                         type="secondary",
-                        use_container_width=True,
+                        width="stretch",
                         key="btn_bookmark_active",
                         disabled=not can_save,
                     ):
