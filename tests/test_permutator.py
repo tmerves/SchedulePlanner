@@ -387,3 +387,66 @@ def test_course_with_linked_discussions_exclusions():
     schedules_no_lec = ScheduleSolver.find_valid_schedules([course_cs], excluded_section_ids={"4834"})
     assert len(schedules_no_lec) == 0
 
+
+
+def _online_course(cid: str, count: int) -> Course:
+    return Course(course_id=cid, title=cid, subject="X", sections=[
+        Section(section_id=f"{cid}-{j}", course_id=cid, instructor="X", meeting_times=[])
+        for j in range(count)
+    ])
+
+
+def test_search_stops_at_limit():
+    courses = [_online_course(f"C{k}", 6) for k in range(7)]  # 6**7 = 279,936 schedules
+    result = ScheduleSolver.search(courses, limit=50)
+    assert len(result.schedules) == 50
+    assert result.complete is False
+
+
+def test_search_reports_complete_when_under_limit():
+    courses = [_online_course("C1", 2), _online_course("C2", 3)]
+    result = ScheduleSolver.search(courses, limit=50)
+    assert len(result.schedules) == 6
+    assert result.complete is True
+
+
+def test_search_stops_at_step_budget():
+    # Six courses that never clash with each other, plus one that clashes with all of them:
+    # there is no answer, and proving it takes 8**6 branches.
+    courses = [
+        Course(course_id=f"C{k}", title="t", subject="X", sections=[
+            Section(section_id=f"C{k}-{j}", course_id=f"C{k}", instructor="X",
+                    meeting_times=parse_time_blocks("MTWRF"[(k + j) % 5], f"{8 + k:02d}:00 - {8 + k:02d}:50"))
+            for j in range(8)
+        ])
+        for k in range(6)
+    ]
+    all_week = [b for d in "MTWRF" for b in parse_time_blocks(d, "07:00 - 22:00")]
+    courses.append(Course(course_id="FULL", title="Full", subject="X", sections=[
+        Section(section_id=f"F{j}", course_id="FULL", instructor="X", meeting_times=all_week)
+        for j in range(10)
+    ]))
+    result = ScheduleSolver.search(courses, max_steps=1000)
+    assert result.schedules == []
+    assert result.complete is False
+    assert ScheduleSolver.search(courses[:2], max_steps=1000).complete is True
+
+
+def test_search_keeps_given_course_order_in_each_schedule():
+    many = Course(course_id="MANY", title="Many", subject="X", sections=[
+        Section(section_id=f"M{j}", course_id="MANY", instructor="X",
+                meeting_times=parse_time_blocks("M", f"{8 + j:02d}:00 - {8 + j:02d}:50"))
+        for j in range(3)
+    ])
+    one = Course(course_id="ONE", title="One", subject="X", sections=[
+        Section(section_id="O1", course_id="ONE", instructor="X", meeting_times=parse_time_blocks("T", "09:00 - 09:50"))
+    ])
+    # ONE has fewer options, so the solver places it first internally
+    schedules = ScheduleSolver.search([many, one]).schedules
+    assert len(schedules) == 3
+    assert all([s.course_id for s in sched.sections] == ["MANY", "ONE"] for sched in schedules)
+
+
+def test_find_valid_schedules_is_unbounded():
+    courses = [_online_course(f"C{k}", 4) for k in range(5)]
+    assert len(ScheduleSolver.find_valid_schedules(courses)) == 4 ** 5

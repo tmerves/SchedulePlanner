@@ -96,11 +96,29 @@ def is_time_conflict(block_a: TimeBlock, block_b: TimeBlock) -> bool:
     # Conflict if start_a < end_b AND start_b < end_a
     return start_a < end_b and start_b < end_a
 
+# Registrar session codes that never run at the same time: the first and second eight weeks of a
+# semester. Other codes (summer 4W1/6W1/12W, ...) have no published dates, so they are assumed to overlap.
+DISJOINT_SESSIONS: set = {frozenset({"8W1", "8W2"})}
+
+
+def sessions_overlap(session_a: Optional[str], session_b: Optional[str]) -> bool:
+    """False only for two sessions known to run in different parts of the semester."""
+    if not session_a or not session_b:
+        return True
+    pair = frozenset({session_a.strip().upper(), session_b.strip().upper()})
+    return pair not in DISJOINT_SESSIONS
+
+
 def do_sections_conflict(sec_a: Section, sec_b: Section) -> bool:
     """
     Determines if two Section objects conflict.
-    Conflict exists if any time block from sec_a conflicts with any time block from sec_b.
+    Conflict exists if any time block from sec_a conflicts with any time block from sec_b,
+    unless the two run in different halves of the semester (sessions 8W1 and 8W2).
     """
+    session_a = sec_a.details.session if sec_a.details else None
+    session_b = sec_b.details.session if sec_b.details else None
+    if not sessions_overlap(session_a, session_b):
+        return False
     for block_a in sec_a.meeting_times:
         for block_b in sec_b.meeting_times:
             if is_time_conflict(block_a, block_b):

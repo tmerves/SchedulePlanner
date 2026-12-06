@@ -14,6 +14,15 @@ from core.session import (
     is_valid_session_id,
 )
 from core.storage import SessionUnavailable, build_store, needs_touch
+from core.terms import (
+    PROJECTED_SUFFIX,
+    Term,
+    add_projected_terms,
+    build_terms,
+    default_term,
+    legacy_aliases,
+    retag_courses,
+)
 from utils.visualizer import create_schedule_calendar, get_course_color_map
 from utils.time_utils import format_meeting_times
 
@@ -68,14 +77,17 @@ def get_store():
     return build_store({"session_store": config} if config else None)
 
 
-def get_manager(session_id: str) -> ScheduleSessionManager:
+def get_manager(
+    session_id: str, start_term: Optional[str], term_aliases: Dict[str, str]
+) -> ScheduleSessionManager:
     """
     Retrieves or initializes the ScheduleSessionManager from Streamlit session_state,
     loading the persisted state once per browser connection.
     Course catalogs remain shared in data/cache.
+    term_aliases renames semesters saved under registrar file IDs to their stable keys.
     """
     if "session_manager" not in st.session_state:
-        manager = ScheduleSessionManager(cache_dir="data/cache", default_term="0009")
+        manager = ScheduleSessionManager(cache_dir="data/cache", default_term=start_term)
         store = get_store()
         st.session_state.persist_blocked = False
         try:
@@ -90,18 +102,18 @@ def get_manager(session_id: str) -> ScheduleSessionManager:
                 except Exception:
                     pass
             else:
-                manager.import_state(state)
+                manager.import_state(state, term_aliases=term_aliases)
                 if needs_touch(manager.last_active):
                     store.save(session_id, manager.export_state(), force=True)
         except SessionUnavailable as e:
             # Storage is unreachable: the saved session is fine, so do not treat this as a new one
-            manager = ScheduleSessionManager(cache_dir="data/cache", default_term="0009")
+            manager = ScheduleSessionManager(cache_dir="data/cache", default_term=start_term)
             st.session_state.persist_blocked = True
             st.session_state.load_retryable = True
             st.session_state.load_error = str(e)
         except Exception as e:
             # Never overwrite a session we could not read: keep the old copy and block saving
-            manager = ScheduleSessionManager(cache_dir="data/cache", default_term="0009")
+            manager = ScheduleSessionManager(cache_dir="data/cache", default_term=start_term)
             st.session_state.persist_blocked = True
             st.session_state.load_retryable = False
             st.session_state.load_error = str(e)
@@ -133,10 +145,18 @@ def fetch_semesters() -> List[Dict[str, str]]:
 
 
 @st.cache_data(show_spinner=False, ttl=1800)
-def fetch_subjects(term_code: str) -> List[Dict[str, str]]:
-    """Cached fetch of available academic subjects for the chosen term."""
-    with ScraperClient(term=term_code) as client:
-        return client.get_available_subjects(term=term_code)
+def fetch_subjects(file_id: str) -> List[Dict[str, str]]:
+    """Cached fetch of available academic subjects for a registrar file ID."""
+    with ScraperClient(term=file_id) as client:
+        return client.get_available_subjects(term=file_id)
+
+
+def load_terms() -> List[Term]:
+    """Semesters from the registrar, oldest first. Empty if the registrar cannot be reached."""
+    try:
+        return build_terms(fetch_semesters())
+    except Exception:
+        return []  # failures are not cached, so the next rerun tries again
 
 
 def get_organized_course_sections(course: Course):
@@ -371,7 +391,7 @@ def render_clickable_calendar(schedule: Schedule, color_map: Dict[str, str], cha
     fig = create_schedule_calendar(schedule, course_colors=color_map, dark=dark)
     event = st.plotly_chart(
         fig,
-        use_container_width=True,
+        width="stretch",
         theme=None,  # our own palette is authoritative; Streamlit's theme must not restyle it
         key=f"{chart_id}_{nonce}_{'dark' if dark else 'light'}",
         on_select="rerun",
@@ -390,7 +410,11 @@ def render_clickable_calendar(schedule: Schedule, color_map: Dict[str, str], cha
 
 # Initialize per-user session and session manager
 current_session_id = init_user_session()
-manager = get_manager(current_session_id)
+published_terms = load_terms()
+_start = default_term(published_terms)
+manager = get_manager(current_session_id, _start.key if _start else None, legacy_aliases(published_terms))
+# Later semesters the registrar has not published yet, planned from last year's catalog
+terms = add_projected_terms(published_terms, keep_keys=manager.get_known_terms())
 
 if st.session_state.get("persist_blocked"):
     if st.session_state.get("load_retryable"):
@@ -420,22 +444,33 @@ st.sidebar.caption("University at Albany Schedule Generator")
 with st.sidebar.expander("🔗 Session & Unique URL", expanded=False):
     st.write(f"**Session ID:** `{current_session_id}`")
     st.caption("Your courses and schedules are tied to this URL session. Bookmark to return, but sessions are deleted after 3 days of inactivity.")
-    if st.button("🆕 Start Fresh Session", use_container_width=True, key="btn_fresh_session"):
+    if st.button("🆕 Start Fresh Session", width="stretch", key="btn_fresh_session"):
         new_sid = generate_session_id()
         st.query_params["session_id"] = new_sid
         st.rerun()
 
 # Semester Selection
-semesters = fetch_semesters()
-if not semesters:
+term_by_key: Dict[str, Term] = {t.key: t for t in terms}
+semester_options = {t.key: t.name for t in terms}  # key -> display name, oldest first
+selected_term: Optional[Term] = None
+if not terms:
     st.sidebar.error("⚠️ Connection error: Unable to load academic semesters from registrar. An active internet connection is required to fetch course schedules.")
-    semester_options = {}
     selected_sem_name = ""
     selected_term_code = None
 else:
-    semester_options = {s["name"]: s["value"] for s in semesters}
-    selected_sem_name = st.sidebar.selectbox("Academic Semester", list(semester_options.keys()), index=0)
-    selected_term_code = semester_options[selected_sem_name]
+    term_keys = list(term_by_key)
+    # Open on the semester this session was last using, else the one being registered for
+    start_key = manager.active_term_code if manager.active_term_code in term_by_key else (_start.key if _start else term_keys[0])
+    selected_term_code = st.sidebar.selectbox(
+        "Academic Semester",
+        term_keys,
+        index=term_keys.index(start_key),
+        format_func=lambda key: semester_options[key],
+    )
+    selected_term = term_by_key[selected_term_code]
+    selected_sem_name = selected_term.name
+    if selected_term.projected:
+        st.sidebar.caption(f"Projected from {selected_term.projected_from.name}'s classes.")
 
 # Synchronize manager's active semester and isolate catalog/schedules per semester
 if selected_term_code:
@@ -451,7 +486,7 @@ if selected_term_code:
             st.session_state.schedule_idx = 0
 
     # Subject Selection
-    subjects = fetch_subjects(selected_term_code)
+    subjects = fetch_subjects(selected_term.file_id)
     if not subjects:
         st.sidebar.warning("⚠️ Could not load subjects for the selected semester. Please check your connection or retry.")
     subject_map = {f"{s['code']} - {s['label']}": s["code"] for s in subjects} if subjects else {}
@@ -467,17 +502,18 @@ else:
     selected_subject_codes = []
 
 # Fetch Catalog Action
-if st.sidebar.button("📥 Fetch Course Catalog", type="primary", use_container_width=True, disabled=not selected_term_code):
+if st.sidebar.button("📥 Fetch Course Catalog", type="primary", width="stretch", disabled=not selected_term_code):
     if not selected_subject_codes:
         st.sidebar.warning("Please select at least one subject first.")
     else:
         with st.spinner(f"Loading courses for {len(selected_subject_codes)} subject(s)..."):
             combined_courses: List[Course] = []
             fetch_errors: List[str] = []
-            with ScraperClient(term=selected_term_code) as client:
+            with ScraperClient(term=selected_term.file_id) as client:
                 for code in selected_subject_codes:
                     # Check disk cache first
-                    cached = manager.get_cached_catalog(selected_term_code, code)
+                    # A projected semester reads (and fills) its source semester's cache
+                    cached = manager.get_cached_catalog(selected_term.catalog_key, code)
                     # Caches written before section details existed have none; refetch once.
                     if cached is not None and not any(s.details for c in cached for s in c.sections):
                         cached = None
@@ -485,14 +521,18 @@ if st.sidebar.button("📥 Fetch Course Catalog", type="primary", use_container_
                         combined_courses.extend(cached)
                     else:
                         try:
-                            courses = client.fetch_courses(code, term=selected_term_code)
+                            courses = client.fetch_courses(code, term=selected_term.file_id)
+                            # The scraper tags courses with the file ID; sessions use the semester key
+                            courses = retag_courses(courses, selected_term.catalog_key)
                             if courses:
-                                manager.cache_catalog(selected_term_code, code, courses)
+                                manager.cache_catalog(selected_term.catalog_key, code, courses)
                                 combined_courses.extend(courses)
                             else:
                                 fetch_errors.append(f"{code}: no courses returned")
                         except Exception as e:
                             fetch_errors.append(f"{code}: {e}")
+            if selected_term.projected:
+                combined_courses = retag_courses(combined_courses, selected_term_code)
             if fetch_errors:
                 for err in fetch_errors:
                     st.sidebar.error(f"⚠️ Error fetching {err}")
@@ -507,7 +547,7 @@ st.sidebar.markdown("---")
 st.sidebar.subheader(f"📋 Selected Courses for {display_sem_name} ({len(manager.selected_courses)})")
 
 if manager.selected_courses:
-    if st.sidebar.button(f"Clear All ({display_sem_name})", use_container_width=True):
+    if st.sidebar.button(f"Clear All ({display_sem_name})", width="stretch"):
         manager.clear_courses()
         save_state()
         st.rerun()
@@ -523,6 +563,24 @@ else:
     st.sidebar.info(f"No courses selected for {display_sem_name}. Search and add courses in **🔍 Catalog Browser**.")
 
 
+
+if selected_term is not None and selected_term.projected:
+    source_name = selected_term.projected_from.name
+    real_name = selected_term.name.replace(" (projected)", "")
+    if selected_term.key.removesuffix(PROJECTED_SUFFIX) in term_by_key:
+        st.warning(
+            f"**The registrar has now published {real_name}.** This is the plan you made before that, "
+            f"so its sections may no longer exist. Pick **{real_name}** in **Academic Semester** and "
+            f"build the real schedule there.",
+            icon="🔮",
+        )
+    else:
+        st.warning(
+            f"**{real_name} is not published by the registrar yet.** This planner uses **{source_name}**'s "
+            f"classes as a stand-in, so section numbers, times and instructors will change. Once the "
+            f"registrar lists {real_name}, pick it from **Academic Semester** and build the real schedule there.",
+            icon="🔮",
+        )
 
 # Main Area: 4 Interactive Tabs
 tab_catalog, tab_filters, tab_viewer, tab_saved = st.tabs([
@@ -664,15 +722,23 @@ with tab_viewer:
     else:
         col_calc, col_clear_calc = st.columns([2, 1])
         if col_calc.button("🚀 Compute All Conflict-Free Schedules", type="primary", key="btn_compute_schedules"):
-            with st.spinner("Finding all valid schedule combinations..."):
-                results = manager.solve_schedule()
-                st.session_state.computed_schedules = results
+            with st.spinner("Finding valid schedule combinations..."):
+                search = manager.search_schedules()
+                st.session_state.computed_schedules = search.schedules
+                st.session_state.schedules_complete = search.complete
                 st.session_state.schedule_idx = 0
 
         computed_schedules: Optional[List[Schedule]] = st.session_state.get("computed_schedules")
 
         if computed_schedules is not None:
-            if len(computed_schedules) == 0:
+            search_complete = st.session_state.get("schedules_complete", True)
+            if len(computed_schedules) == 0 and not search_complete:
+                st.warning(
+                    "⏱️ **Search stopped early.** These courses have too many section combinations to check "
+                    "in one go. Turn off sections you would not take in **⚙️ Section Filter Checklist**, "
+                    "then compute again."
+                )
+            elif len(computed_schedules) == 0:
                 st.error("❌ **No Conflict-Free Schedules Found**")
                 st.markdown(
                     """
@@ -684,7 +750,14 @@ with tab_viewer:
                 )
             else:
                 total_schedules = len(computed_schedules)
-                st.success(f"🎉 Generated **{total_schedules}** valid conflict-free schedule permutations for {selected_sem_name}!")
+                if search_complete:
+                    st.success(f"🎉 Generated **{total_schedules}** valid conflict-free schedule permutations for {selected_sem_name}!")
+                else:
+                    st.info(
+                        f"Showing the first **{total_schedules}** conflict-free schedules for {selected_sem_name}; "
+                        "there are more. Turn off sections you would not take in **⚙️ Section Filter Checklist** "
+                        "to narrow the list."
+                    )
 
                 # Index bounds check
                 current_idx = st.session_state.get("schedule_idx", 0)
@@ -694,7 +767,7 @@ with tab_viewer:
                 # Navigation and Action Toolbar
                 nav_prev, nav_info, nav_next, nav_save = st.columns([1, 2, 1, 2])
                 
-                if nav_prev.button("⬅️ Previous", disabled=(current_idx <= 0), use_container_width=True, key="btn_schedule_prev"):
+                if nav_prev.button("⬅️ Previous", disabled=(current_idx <= 0), width="stretch", key="btn_schedule_prev"):
                     st.session_state.schedule_idx = max(0, current_idx - 1)
                     st.rerun()
 
@@ -703,7 +776,7 @@ with tab_viewer:
                     unsafe_allow_html=True
                 )
 
-                if nav_next.button("Next ➡️", disabled=(current_idx >= total_schedules - 1), use_container_width=True, key="btn_schedule_next"):
+                if nav_next.button("Next ➡️", disabled=(current_idx >= total_schedules - 1), width="stretch", key="btn_schedule_next"):
                     st.session_state.schedule_idx = min(total_schedules - 1, current_idx + 1)
                     st.rerun()
 
@@ -715,13 +788,13 @@ with tab_viewer:
                 already_saved = any({s.section_id for s in saved.sections} == curr_sec_ids for saved in saved_list)
 
                 if already_saved:
-                    nav_save.button("⭐ Bookmarked", disabled=True, use_container_width=True, key="btn_bookmark_disabled")
+                    nav_save.button("⭐ Bookmarked", disabled=True, width="stretch", key="btn_bookmark_disabled")
                 else:
                     can_save = len(saved_list) < manager.MAX_SAVED_SCHEDULES
                     if nav_save.button(
                         "💾 Bookmark Schedule",
                         type="secondary",
-                        use_container_width=True,
+                        width="stretch",
                         key="btn_bookmark_active",
                         disabled=not can_save,
                     ):
@@ -753,8 +826,8 @@ with tab_viewer:
 with tab_saved:
     st.header("Saved Schedules Explorer")
 
-    term_name_map = {v: k for k, v in semester_options.items()}
-    explorer_options = list(semester_options.values())
+    term_name_map = dict(semester_options)
+    explorer_options = list(semester_options)
     default_explorer_idx = explorer_options.index(selected_term_code) if selected_term_code in explorer_options else 0
     view_term_code = st.selectbox(
         "Browse Saved Schedules for Semester:",

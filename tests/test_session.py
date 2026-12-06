@@ -716,3 +716,102 @@ def test_legacy_cache_without_details_still_loads(tmp_path):
     manager = ScheduleSessionManager(cache_dir=str(cache_dir))
     loaded = manager.get_cached_catalog("0009", "CS")
     assert loaded[0].sections[0].details is None
+
+
+def test_lecture_with_all_discussions_excluded_is_not_offered_alone():
+    lecture = Section(
+        section_id="1000", course_id="BIO101", instructor="Prof A",
+        meeting_times=parse_time_blocks("M", "09:00 - 10:00"), linked_sections=["2000", "2001"],
+    )
+    disc_a = Section(
+        section_id="2000", course_id="BIO101", instructor="TA", component="Discussion",
+        meeting_times=parse_time_blocks("T", "09:00 - 10:00"),
+    )
+    disc_b = Section(
+        section_id="2001", course_id="BIO101", instructor="TA", component="Discussion",
+        meeting_times=parse_time_blocks("W", "09:00 - 10:00"),
+    )
+    course = Course(course_id="BIO101", title="Biology", subject="BIO", sections=[lecture, disc_a, disc_b])
+    manager = ScheduleSessionManager(default_term="0009")
+    manager.add_course(course)
+
+    manager.toggle_section("2000", is_active=False)
+    schedules = manager.solve_schedule()
+    assert [[s.section_id for s in sched.sections] for sched in schedules] == [["1000", "2001"]]
+
+    manager.toggle_section("2001", is_active=False)
+    assert manager.solve_schedule() == []
+
+
+def test_search_schedules_is_bounded(monkeypatch):
+    manager = ScheduleSessionManager(default_term="0009")
+    for k in range(6):
+        cid = f"C{k}"
+        manager.add_course(Course(course_id=cid, title=cid, subject="X", sections=[
+            Section(section_id=f"{cid}-{j}", course_id=cid, instructor="X", meeting_times=[])
+            for j in range(5)
+        ]))
+    monkeypatch.setattr(manager, "MAX_COMPUTED_SCHEDULES", 100)
+    result = manager.search_schedules()
+    assert len(result.schedules) == 100
+    assert result.complete is False
+
+
+def test_catalog_cache_expires(tmp_path, mock_courses):
+    manager = ScheduleSessionManager(cache_dir=str(tmp_path / "cache"))
+    manager.cache_catalog("0009", "CS", mock_courses)
+    path = tmp_path / "cache" / "0009_CS.json"
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=60) is not None
+
+    old = path.stat().st_mtime - 3600
+    os.utime(path, (old, old))
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=60) is None
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=None) is not None
+    assert path.exists()  # an expired copy is replaced by the next fetch, not deleted
+
+
+def test_catalog_cache_write_leaves_no_temp_files(tmp_path, mock_courses):
+    manager = ScheduleSessionManager(cache_dir=str(tmp_path / "cache"))
+    manager.cache_catalog("0009", "CS", mock_courses)
+    manager.cache_catalog("0009", "CS", mock_courses)
+    assert sorted(p.name for p in (tmp_path / "cache").iterdir()) == ["0009_CS.json"]
+
+
+def test_import_state_renames_legacy_file_ids(mock_courses):
+    old = ScheduleSessionManager(default_term="0009")
+    for course in mock_courses:
+        old.add_course(course)
+    old.toggle_section("A2", is_active=False)
+    old.save_schedule(old.solve_schedule()[0])
+    state = old.export_state()
+    assert set(state["semesters"]) == {"0009"}
+
+    aliases = {"0009": "2026-fall", "0007": "2027-spring"}
+    new = ScheduleSessionManager(default_term="2027-spring")
+    new.import_state(state, term_aliases=aliases)
+    assert new.active_term_code == "2026-fall"
+    assert set(new.selected_courses) == {"CS101", "MATH101"}
+    assert new.excluded_section_ids == {"A2"}
+    assert all(c.term_code == "2026-fall" for c in new.selected_courses.values())
+    assert all(s.term_code == "2026-fall" for c in new.selected_courses.values() for s in c.sections)
+    saved = new.get_saved_schedules("2026-fall")
+    assert len(saved) == 1 and saved[0].term_code == "2026-fall"
+    assert all(s.term_code == "2026-fall" for s in saved[0].sections)
+    # Courses from the renamed semester and freshly fetched ones can be solved together
+    assert new.solve_schedule() != []
+    assert "0009" not in new.export_state()["semesters"]
+
+
+def test_import_state_prefers_semester_already_under_new_key(mock_courses):
+    state = {
+        "semesters": {
+            "2026-fall": {"selected_courses": [mock_courses[0].model_dump(mode="json")]},
+            "0009": {"selected_courses": [mock_courses[1].model_dump(mode="json")]},
+        },
+        "active_term": "2026-fall",
+    }
+    manager = ScheduleSessionManager()
+    manager.import_state(state, term_aliases={"0009": "2026-fall"})
+    assert set(manager.get_known_terms()) >= {"2026-fall"}
+    manager.set_term("2026-fall")
+    assert set(manager.selected_courses) == {"CS101"}

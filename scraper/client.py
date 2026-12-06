@@ -11,6 +11,8 @@ from scraper.rate_limiter import (
 
 logger = logging.getLogger(__name__)
 
+USER_AGENT = "SchedulePlanner/1.0 (+https://github.com/tmerves/SchedulePlanner)"
+
 class ScraperClient:
     """
     A university schedule scraper client that sends a POST request with parameters modeled from
@@ -28,7 +30,8 @@ class ScraperClient:
         self.base_url = base_url
         self.search_page_url = "https://www.albany.edu/registrar/schedule-classes"
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            # Identify the tool honestly so registrar staff can see what is calling them
+            "User-Agent": USER_AGENT,
             "Referer": "https://www.albany.edu/registrar/schedule-classes",
             "Origin": "https://www.albany.edu",
         }

@@ -2,21 +2,31 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Set, Optional, Dict, Any
 from models.schema import Course, Section, Schedule
-from solver.permutator import ScheduleSolver
+from solver.permutator import ScheduleSearchResult, ScheduleSolver
 
 
 SESSION_SCHEMA_VERSION: int = 1
 MAX_SELECTED_COURSES: int = 15
 MAX_SAVED_SCHEDULES: int = 8
+# Bounds for interactive solving: a public instance must not let one request enumerate millions
+# of schedules (memory) or walk a huge conflict tree (CPU). 1M steps is a few seconds at worst.
+MAX_COMPUTED_SCHEDULES: int = 500
+MAX_SOLVER_STEPS: int = 1_000_000
+# Course catalogs are refetched once their cache file is this old (seats change during registration)
+CATALOG_CACHE_TTL_SECONDS: float = 6 * 3600
 
 
 class ScheduleSessionManager:
     MAX_SELECTED_COURSES: int = MAX_SELECTED_COURSES
     MAX_SAVED_SCHEDULES: int = MAX_SAVED_SCHEDULES
+    MAX_COMPUTED_SCHEDULES: int = MAX_COMPUTED_SCHEDULES
+    MAX_SOLVER_STEPS: int = MAX_SOLVER_STEPS
 
     def __init__(self, cache_dir: str = "data/cache", default_term: Optional[str] = None):
         """
@@ -139,16 +149,26 @@ class ScheduleSessionManager:
             "saved_schedules": [self._schedule_to_json_data(s) for s in state["saved_schedules"]],
         }
 
-    def _deserialize_semester(self, term_code: str, data: dict) -> None:
-        """Deserializes a dictionary into a specific semester's state."""
+    def _deserialize_semester(
+        self, term_code: str, data: dict, term_aliases: Optional[Dict[str, str]] = None
+    ) -> None:
+        """
+        Deserializes a dictionary into a specific semester's state.
+        Objects tagged with an old term code listed in term_aliases are retagged to term_code.
+        """
         self._ensure_term_exists(term_code)
+        aliases = term_aliases or {}
+
+        def needs_tag(value: Optional[str]) -> bool:
+            return term_code != "default" and (value is None or value in aliases)
+
         courses = {}
         for c_data in data.get("selected_courses", []):
             c_obj = self._course_from_dict(c_data)
-            if c_obj.term_code is None and term_code != "default":
+            if needs_tag(c_obj.term_code):
                 c_obj.term_code = term_code
             for sec in c_obj.sections:
-                if sec.term_code is None and term_code != "default":
+                if needs_tag(sec.term_code):
                     sec.term_code = term_code
             courses[c_obj.course_id] = c_obj
 
@@ -156,8 +176,11 @@ class ScheduleSessionManager:
         saved = []
         for s_data in data.get("saved_schedules", []):
             s_obj = self._schedule_from_dict(s_data)
-            if s_obj.term_code is None and term_code != "default":
+            if needs_tag(s_obj.term_code):
                 s_obj.term_code = term_code
+            for sec in s_obj.sections:
+                if needs_tag(sec.term_code):
+                    sec.term_code = term_code
             saved.append(s_obj)
 
         self._semesters[term_code] = {
@@ -171,7 +194,8 @@ class ScheduleSessionManager:
     def cache_catalog(self, term_code: str, subject_code: str, courses: List[Course]) -> None:
         """
         Saves parsed courses to data/cache/{term_code}_{subject_code}.json.
-        Ensures each course's term_code is properly tagged.
+        Ensures each course's term_code is properly tagged. The file is written under a temporary
+        name and renamed, so a session reading it at the same time never sees half a file.
         """
         if not courses:
             return
@@ -186,19 +210,36 @@ class ScheduleSessionManager:
                     sec.term_code = term_code
 
         serialized_courses = [self._course_to_json_data(course) for course in courses]
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(serialized_courses, f, indent=4, ensure_ascii=False)
+        tmp = filepath.with_name(f"{filepath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(serialized_courses, f, indent=4, ensure_ascii=False)
+            os.replace(tmp, filepath)
+        finally:
+            tmp.unlink(missing_ok=True)
 
-    def get_cached_catalog(self, term_code: str, subject_code: str, force_refresh: bool = False) -> Optional[List[Course]]:
+    def get_cached_catalog(
+        self,
+        term_code: str,
+        subject_code: str,
+        force_refresh: bool = False,
+        max_age_seconds: Optional[float] = CATALOG_CACHE_TTL_SECONDS,
+    ) -> Optional[List[Course]]:
         """
-        Retrieves cached courses if the file exists on disk.
+        Retrieves cached courses if the file exists on disk and is newer than max_age_seconds
+        (None keeps it forever). Seat counts and instructors change during registration, so an
+        old copy is treated as missing and the caller fetches the subject again.
         Ensures term_code is set on retrieved Course objects.
         """
         if force_refresh:
             return None
 
         filepath = self.cache_dir / f"{term_code}_{subject_code}.json"
-        if not filepath.exists():
+        try:
+            age = time.time() - filepath.stat().st_mtime
+        except OSError:
+            return None
+        if max_age_seconds is not None and age > max_age_seconds:
             return None
         
         try:
@@ -311,11 +352,41 @@ class ScheduleSessionManager:
             active_courses.append(new_course)
         return active_courses
 
+    def _solver_inputs(self, term_code: Optional[str] = None):
+        """
+        Selected courses (every section, tagged with the semester) and the excluded IDs.
+        The solver gets every section plus the excluded IDs, not get_active_courses(): with the
+        excluded sections removed it could no longer tell that a lecture still needs a
+        discussion or lab, and would offer the lecture on its own.
+        """
+        target_term = term_code or self._active_term_code
+        self._ensure_term_exists(target_term)
+        selected = self._semesters[target_term]["selected_courses"]
+        excluded = set(self._semesters[target_term]["excluded_section_ids"])
+        fallback_term = target_term if target_term != "default" else None
+        courses = [
+            course if course.term_code else course.model_copy(update={"term_code": fallback_term})
+            for course in selected.values()
+        ]
+        return courses, excluded
+
     def solve_schedule(self, term_code: Optional[str] = None) -> List[Schedule]:
+        """Every conflict-free schedule for the given or active semester, with no bound."""
+        courses, excluded = self._solver_inputs(term_code)
+        return ScheduleSolver.find_valid_schedules(courses, excluded_section_ids=excluded)
+
+    def search_schedules(self, term_code: Optional[str] = None) -> ScheduleSearchResult:
         """
-        Feeds get_active_courses() for the given or active semester into ScheduleSolver.find_valid_schedules().
+        Conflict-free schedules for the given or active semester, bounded by
+        MAX_COMPUTED_SCHEDULES results and MAX_SOLVER_STEPS steps. Use this for user requests.
         """
-        return ScheduleSolver.find_valid_schedules(self.get_active_courses(term_code))
+        courses, excluded = self._solver_inputs(term_code)
+        return ScheduleSolver.search(
+            courses,
+            excluded_section_ids=excluded,
+            limit=self.MAX_COMPUTED_SCHEDULES,
+            max_steps=self.MAX_SOLVER_STEPS,
+        )
 
     # --- Saved Schedules Management ---
 
@@ -467,13 +538,36 @@ class ScheduleSessionManager:
             "semesters": semesters_dict,
         }
 
-    def import_state(self, state: dict, term_code: Optional[str] = None) -> None:
+    def import_state(
+        self,
+        state: dict,
+        term_code: Optional[str] = None,
+        term_aliases: Optional[Dict[str, str]] = None,
+    ) -> None:
         """
         Loads a dict produced by export_state (or any older layout) into this manager.
         Unknown keys are ignored and missing metadata is accepted.
+        term_aliases maps old semester codes to current ones (registrar file IDs to semester
+        keys); semesters, the active semester and every stored course and schedule are renamed.
         """
         if not isinstance(state, dict):
             raise ValueError("Session state must be a JSON object")
+        aliases = term_aliases or {}
+        if aliases:
+            state = dict(state)
+            if isinstance(state.get("semesters"), dict):
+                renamed: Dict[str, Any] = {}
+                for term, term_data in state["semesters"].items():
+                    new_term = aliases.get(term, term)
+                    # A semester already saved under its new name wins over its old copy
+                    if new_term in renamed and term in aliases:
+                        continue
+                    renamed[new_term] = term_data
+                state["semesters"] = renamed
+            if state.get("active_term") in aliases:
+                state["active_term"] = aliases[state["active_term"]]
+            if state.get("term_code") in aliases:
+                state["term_code"] = aliases[state["term_code"]]
 
         created = state.get("created_at")
         last = state.get("last_active")
@@ -490,14 +584,14 @@ class ScheduleSessionManager:
                 if term == "default" and self._active_term_code != "default" and (self._active_term_code not in state["semesters"] or not state["semesters"][self._active_term_code]["selected_courses"]):
                     target_term = self._active_term_code
                 if term_code is None or target_term == term_code:
-                    self._deserialize_semester(target_term, term_data)
+                    self._deserialize_semester(target_term, term_data, term_aliases=aliases)
             if term_code is None and "active_term" in state and state["active_term"] != "default":
                 self._active_term_code = state["active_term"]
                 self._ensure_term_exists(self._active_term_code)
         elif "selected_courses" in state:
             # Legacy flat format or single semester file
             target_term = term_code or state.get("term_code") or self._active_term_code
-            self._deserialize_semester(target_term, state)
+            self._deserialize_semester(target_term, state, term_aliases=aliases)
             if self._active_term_code == "default" and target_term != "default":
                 self._active_term_code = target_term
 
