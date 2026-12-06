@@ -6,17 +6,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Set, Optional, Dict, Any
 from models.schema import Course, Section, Schedule
-from solver.permutator import ScheduleSolver
+from solver.permutator import ScheduleSearchResult, ScheduleSolver
 
 
 SESSION_SCHEMA_VERSION: int = 1
 MAX_SELECTED_COURSES: int = 15
 MAX_SAVED_SCHEDULES: int = 8
+# Bounds for interactive solving: a public instance must not let one request enumerate millions
+# of schedules (memory) or walk a huge conflict tree (CPU). 1M steps is a few seconds at worst.
+MAX_COMPUTED_SCHEDULES: int = 500
+MAX_SOLVER_STEPS: int = 1_000_000
 
 
 class ScheduleSessionManager:
     MAX_SELECTED_COURSES: int = MAX_SELECTED_COURSES
     MAX_SAVED_SCHEDULES: int = MAX_SAVED_SCHEDULES
+    MAX_COMPUTED_SCHEDULES: int = MAX_COMPUTED_SCHEDULES
+    MAX_SOLVER_STEPS: int = MAX_SOLVER_STEPS
 
     def __init__(self, cache_dir: str = "data/cache", default_term: Optional[str] = None):
         """
@@ -311,9 +317,9 @@ class ScheduleSessionManager:
             active_courses.append(new_course)
         return active_courses
 
-    def solve_schedule(self, term_code: Optional[str] = None) -> List[Schedule]:
+    def _solver_inputs(self, term_code: Optional[str] = None):
         """
-        Solves the selected courses for the given or active semester.
+        Selected courses (every section, tagged with the semester) and the excluded IDs.
         The solver gets every section plus the excluded IDs, not get_active_courses(): with the
         excluded sections removed it could no longer tell that a lecture still needs a
         discussion or lab, and would offer the lecture on its own.
@@ -327,7 +333,25 @@ class ScheduleSessionManager:
             course if course.term_code else course.model_copy(update={"term_code": fallback_term})
             for course in selected.values()
         ]
+        return courses, excluded
+
+    def solve_schedule(self, term_code: Optional[str] = None) -> List[Schedule]:
+        """Every conflict-free schedule for the given or active semester, with no bound."""
+        courses, excluded = self._solver_inputs(term_code)
         return ScheduleSolver.find_valid_schedules(courses, excluded_section_ids=excluded)
+
+    def search_schedules(self, term_code: Optional[str] = None) -> ScheduleSearchResult:
+        """
+        Conflict-free schedules for the given or active semester, bounded by
+        MAX_COMPUTED_SCHEDULES results and MAX_SOLVER_STEPS steps. Use this for user requests.
+        """
+        courses, excluded = self._solver_inputs(term_code)
+        return ScheduleSolver.search(
+            courses,
+            excluded_section_ids=excluded,
+            limit=self.MAX_COMPUTED_SCHEDULES,
+            max_steps=self.MAX_SOLVER_STEPS,
+        )
 
     # --- Saved Schedules Management ---
 

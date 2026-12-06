@@ -664,15 +664,23 @@ with tab_viewer:
     else:
         col_calc, col_clear_calc = st.columns([2, 1])
         if col_calc.button("🚀 Compute All Conflict-Free Schedules", type="primary", key="btn_compute_schedules"):
-            with st.spinner("Finding all valid schedule combinations..."):
-                results = manager.solve_schedule()
-                st.session_state.computed_schedules = results
+            with st.spinner("Finding valid schedule combinations..."):
+                search = manager.search_schedules()
+                st.session_state.computed_schedules = search.schedules
+                st.session_state.schedules_complete = search.complete
                 st.session_state.schedule_idx = 0
 
         computed_schedules: Optional[List[Schedule]] = st.session_state.get("computed_schedules")
 
         if computed_schedules is not None:
-            if len(computed_schedules) == 0:
+            search_complete = st.session_state.get("schedules_complete", True)
+            if len(computed_schedules) == 0 and not search_complete:
+                st.warning(
+                    "⏱️ **Search stopped early.** These courses have too many section combinations to check "
+                    "in one go. Turn off sections you would not take in **⚙️ Section Filter Checklist**, "
+                    "then compute again."
+                )
+            elif len(computed_schedules) == 0:
                 st.error("❌ **No Conflict-Free Schedules Found**")
                 st.markdown(
                     """
@@ -684,7 +692,14 @@ with tab_viewer:
                 )
             else:
                 total_schedules = len(computed_schedules)
-                st.success(f"🎉 Generated **{total_schedules}** valid conflict-free schedule permutations for {selected_sem_name}!")
+                if search_complete:
+                    st.success(f"🎉 Generated **{total_schedules}** valid conflict-free schedule permutations for {selected_sem_name}!")
+                else:
+                    st.info(
+                        f"Showing the first **{total_schedules}** conflict-free schedules for {selected_sem_name}; "
+                        "there are more. Turn off sections you would not take in **⚙️ Section Filter Checklist** "
+                        "to narrow the list."
+                    )
 
                 # Index bounds check
                 current_idx = st.session_state.get("schedule_idx", 0)

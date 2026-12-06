@@ -741,3 +741,17 @@ def test_lecture_with_all_discussions_excluded_is_not_offered_alone():
 
     manager.toggle_section("2001", is_active=False)
     assert manager.solve_schedule() == []
+
+
+def test_search_schedules_is_bounded(monkeypatch):
+    manager = ScheduleSessionManager(default_term="0009")
+    for k in range(6):
+        cid = f"C{k}"
+        manager.add_course(Course(course_id=cid, title=cid, subject="X", sections=[
+            Section(section_id=f"{cid}-{j}", course_id=cid, instructor="X", meeting_times=[])
+            for j in range(5)
+        ]))
+    monkeypatch.setattr(manager, "MAX_COMPUTED_SCHEDULES", 100)
+    result = manager.search_schedules()
+    assert len(result.schedules) == 100
+    assert result.complete is False

@@ -1,3 +1,3 @@
-from .permutator import ScheduleSolver
+from .permutator import ScheduleSearchResult, ScheduleSolver
 
-__all__ = ["ScheduleSolver"]
+__all__ = ["ScheduleSearchResult", "ScheduleSolver"]

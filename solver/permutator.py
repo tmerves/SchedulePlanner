@@ -1,6 +1,14 @@
+from dataclasses import dataclass
 from typing import List, Set, Optional
 from models.schema import Course, Section, Schedule
 from utils.time_utils import do_sections_conflict
+
+@dataclass
+class ScheduleSearchResult:
+    """Schedules found by ScheduleSolver.search(); complete is False when a bound stopped the search."""
+    schedules: List[Schedule]
+    complete: bool
+
 
 class ScheduleSolver:
     @staticmethod
@@ -57,20 +65,27 @@ class ScheduleSolver:
         return options
 
     @staticmethod
-    def find_valid_schedules(
-        courses: List[Course], 
-        excluded_section_ids: Optional[Set[str]] = None
-    ) -> List[Schedule]:
+    def search(
+        courses: List[Course],
+        excluded_section_ids: Optional[Set[str]] = None,
+        limit: Optional[int] = None,
+        max_steps: Optional[int] = None,
+    ) -> ScheduleSearchResult:
         """
-        Finds all valid, non-overlapping schedules from the list of courses.
+        Finds valid, non-overlapping schedules from the list of courses.
         Uses recursive backtracking with early pruning to avoid evaluating
         conflicting section branches.
-        
+
         Filters out any sections whose ID is present in excluded_section_ids.
         Supports bundled sections (e.g. Lecture + Discussion).
+
+        Courses with the fewest options are placed first, which prunes conflicts sooner; each
+        schedule still lists its sections in the order the courses were given.
+        The search stops once `limit` schedules are found or `max_steps` bundles have been tried,
+        and then reports complete=False. Without either bound it lists every schedule.
         """
         if not courses:
-            return []
+            return ScheduleSearchResult(schedules=[], complete=True)
 
         # Check that courses do not span across multiple different semesters
         terms = {c.term_code for c in courses if getattr(c, "term_code", None) is not None}
@@ -88,23 +103,38 @@ class ScheduleSolver:
         for course in courses:
             options = ScheduleSolver.get_course_options(course, excluded_section_ids)
             if not options:
-                return []
+                return ScheduleSearchResult(schedules=[], complete=True)
             course_options.append(options)
 
+        # Most constrained course first; ties keep the given order
+        order = sorted(range(len(course_options)), key=lambda i: len(course_options[i]))
+        chosen: List[List[Section]] = [[] for _ in course_options]
         schedules: List[Schedule] = []
+        steps = 0
+        stopped = False
 
-        def backtrack(course_idx: int, current_sections: List[Section]) -> None:
-            if course_idx == len(course_options):
+        def backtrack(depth: int, current_sections: List[Section]) -> None:
+            nonlocal steps, stopped
+            if depth == len(order):
                 schedules.append(
                     Schedule(
-                        sections=list(current_sections), 
-                        has_overlap=False, 
+                        sections=[sec for bundle in chosen for sec in bundle],
+                        has_overlap=False,
                         term_code=schedule_term
                     )
                 )
+                if limit is not None and len(schedules) >= limit:
+                    stopped = True
                 return
 
+            course_idx = order[depth]
             for bundle in course_options[course_idx]:
+                if stopped:
+                    return
+                steps += 1
+                if max_steps is not None and steps > max_steps:
+                    stopped = True
+                    return
                 conflict = False
                 for sec in bundle:
                     for existing_sec in current_sections:
@@ -115,10 +145,22 @@ class ScheduleSolver:
                         break
 
                 if not conflict:
+                    chosen[course_idx] = bundle
                     current_sections.extend(bundle)
-                    backtrack(course_idx + 1, current_sections)
+                    backtrack(depth + 1, current_sections)
                     for _ in bundle:
                         current_sections.pop()
 
         backtrack(0, [])
-        return schedules
+        return ScheduleSearchResult(schedules=schedules, complete=not stopped)
+
+    @staticmethod
+    def find_valid_schedules(
+        courses: List[Course], 
+        excluded_section_ids: Optional[Set[str]] = None
+    ) -> List[Schedule]:
+        """
+        Finds all valid, non-overlapping schedules from the list of courses, with no bound.
+        Use search() with a limit for anything driven by user input.
+        """
+        return ScheduleSolver.search(courses, excluded_section_ids).schedules
