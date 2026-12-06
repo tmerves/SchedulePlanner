@@ -716,3 +716,28 @@ def test_legacy_cache_without_details_still_loads(tmp_path):
     manager = ScheduleSessionManager(cache_dir=str(cache_dir))
     loaded = manager.get_cached_catalog("0009", "CS")
     assert loaded[0].sections[0].details is None
+
+
+def test_lecture_with_all_discussions_excluded_is_not_offered_alone():
+    lecture = Section(
+        section_id="1000", course_id="BIO101", instructor="Prof A",
+        meeting_times=parse_time_blocks("M", "09:00 - 10:00"), linked_sections=["2000", "2001"],
+    )
+    disc_a = Section(
+        section_id="2000", course_id="BIO101", instructor="TA", component="Discussion",
+        meeting_times=parse_time_blocks("T", "09:00 - 10:00"),
+    )
+    disc_b = Section(
+        section_id="2001", course_id="BIO101", instructor="TA", component="Discussion",
+        meeting_times=parse_time_blocks("W", "09:00 - 10:00"),
+    )
+    course = Course(course_id="BIO101", title="Biology", subject="BIO", sections=[lecture, disc_a, disc_b])
+    manager = ScheduleSessionManager(default_term="0009")
+    manager.add_course(course)
+
+    manager.toggle_section("2000", is_active=False)
+    schedules = manager.solve_schedule()
+    assert [[s.section_id for s in sched.sections] for sched in schedules] == [["1000", "2001"]]
+
+    manager.toggle_section("2001", is_active=False)
+    assert manager.solve_schedule() == []

@@ -313,9 +313,21 @@ class ScheduleSessionManager:
 
     def solve_schedule(self, term_code: Optional[str] = None) -> List[Schedule]:
         """
-        Feeds get_active_courses() for the given or active semester into ScheduleSolver.find_valid_schedules().
+        Solves the selected courses for the given or active semester.
+        The solver gets every section plus the excluded IDs, not get_active_courses(): with the
+        excluded sections removed it could no longer tell that a lecture still needs a
+        discussion or lab, and would offer the lecture on its own.
         """
-        return ScheduleSolver.find_valid_schedules(self.get_active_courses(term_code))
+        target_term = term_code or self._active_term_code
+        self._ensure_term_exists(target_term)
+        selected = self._semesters[target_term]["selected_courses"]
+        excluded = set(self._semesters[target_term]["excluded_section_ids"])
+        fallback_term = target_term if target_term != "default" else None
+        courses = [
+            course if course.term_code else course.model_copy(update={"term_code": fallback_term})
+            for course in selected.values()
+        ]
+        return ScheduleSolver.find_valid_schedules(courses, excluded_section_ids=excluded)
 
     # --- Saved Schedules Management ---
 
