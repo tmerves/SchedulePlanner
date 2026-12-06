@@ -50,7 +50,7 @@
 
 * **Implemented Tasks:**
   - In `scraper/client.py`:
-    - Base HTTP client with headers modeled after browser requests (`User-Agent`, `Referer`, `Origin`).
+    - Base HTTP client with the `Referer` and `Origin` the registrar expects and an honest `User-Agent` naming the project.
     - `fetch_search_page(term)`: Retrieves registrar landing page.
     - `get_available_semesters() -> list[dict]`: Scrapes active terms dynamically with error fallback handling.
     - `get_available_subjects(term) -> list[dict]`: Scrapes active departments dynamically with error fallback handling.
@@ -168,3 +168,16 @@
   - `app.py`: sessions load and save through the store; unreadable sessions are kept aside and saving is blocked instead of overwritten.
   - `tools/prune_sessions.py` and `deploy/session-data-repo/`: 3-day inactivity deletion, 15-oldest deletion at the 200 MB cap, history squash.
 * **Acceptance Criteria & Status:** `tests/test_storage.py` (redeploy simulation, write coalescing, breaker, size guard) and `tests/test_prune.py` pass. Setup steps are in `deploy/session-data-repo/README.md`.
+
+## Phase 9: Correctness, Load Bounds & Future Semesters [COMPLETED]
+**Goal:** Fix schedule correctness bugs, keep one request from exhausting the server, and let students plan beyond the semesters the registrar has published.
+
+* **Implemented Tasks:**
+  - `core/session.py`: the solver receives excluded section IDs instead of pre-filtered courses, so a lecture is never offered without its required discussion or lab.
+  - `solver/permutator.py`: `search()` with `limit` / `max_steps` and fail-first ordering; `core/session.py:search_schedules()` caps interactive solving at 500 schedules and 1,000,000 steps; `app.py` explains truncated or stopped searches.
+  - `core/session.py`: catalog cache expires after 6 hours and is written atomically.
+  - `core/terms.py`: stable semester keys (`2026-fall`) instead of reused registrar file IDs, with migration of saved sessions; semesters sorted oldest first and the default set to the latest published spring or fall.
+  - `core/terms.py`: projected semesters for the year after the latest published one, using last year's same-season catalog, with their own keys and a warning banner.
+  - `utils/time_utils.py`: `8W1` and `8W2` sections do not conflict.
+  - Pinned `requirements.txt`, `.streamlit/config.toml` with usage statistics off, honest scraper `User-Agent`, `use_container_width` replaced by `width="stretch"`.
+* **Acceptance Criteria & Status:** `tests/test_terms.py` added; new cases in `tests/test_session.py`, `tests/test_permutator.py` and `tests/test_time_utils.py`; full suite passes.
