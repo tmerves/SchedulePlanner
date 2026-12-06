@@ -1,4 +1,5 @@
 from core.terms import (
+    add_projected_terms,
     Term,
     build_terms,
     default_term,
@@ -61,3 +62,44 @@ def test_retag_courses_copies():
     assert tagged[0].term_code == "2026-fall"
     assert tagged[0].sections[0].term_code == "2026-fall"
     assert course.term_code == "0009" and course.sections[0].term_code == "0009"
+
+
+def test_projected_terms_cover_the_next_year():
+    terms = add_projected_terms(build_terms(REGISTRAR))
+    assert [t.key for t in terms] == [
+        "2026-summer", "2026-fall", "2027-winter", "2027-spring",
+        "2027-summer-projected", "2027-fall-projected", "2028-winter-projected", "2028-spring-projected",
+    ]
+    fall = next(t for t in terms if t.key == "2027-fall-projected")
+    assert fall.projected and fall.name == "Fall 2027 (projected)"
+    assert fall.file_id == "0009" and fall.catalog_key == "2026-fall"
+    assert fall.projected_from.name == "Fall 2026"
+
+
+def test_projection_uses_latest_published_same_season():
+    published = build_terms([
+        {"value": "0007", "name": "Spring 2027"}, {"value": "0009", "name": "Fall 2026"},
+        {"value": "0010", "name": "Fall 2025"},
+    ])
+    terms = add_projected_terms(published, ahead=2)
+    assert [t.key for t in terms if t.projected] == ["2027-fall-projected"]  # no summer to project from
+    assert terms[-1].catalog_key == "2026-fall"
+
+
+def test_projection_is_kept_for_sessions_after_real_term_is_published():
+    published = build_terms([{"value": "0009", "name": "Fall 2027"}, {"value": "0007", "name": "Spring 2027"}])
+    terms = add_projected_terms(published, ahead=0, keep_keys=["2027-fall-projected", "2027-fall", "junk"])
+    keys = [t.key for t in terms]
+    assert keys == ["2027-spring", "2027-fall", "2027-fall-projected"]
+    assert terms[-1].catalog_key == "2027-fall"
+
+
+def test_projections_are_never_default_or_aliases():
+    terms = add_projected_terms(build_terms(REGISTRAR))
+    assert default_term(terms).key == "2027-spring"
+    assert legacy_aliases(terms)["0009"] == "2026-fall"
+
+
+def test_no_projections_without_seasonal_terms():
+    published = build_terms([{"value": "0042", "name": "Special Session"}])
+    assert add_projected_terms(published) == published

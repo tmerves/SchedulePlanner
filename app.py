@@ -14,7 +14,15 @@ from core.session import (
     is_valid_session_id,
 )
 from core.storage import SessionUnavailable, build_store, needs_touch
-from core.terms import Term, build_terms, default_term, legacy_aliases, retag_courses
+from core.terms import (
+    PROJECTED_SUFFIX,
+    Term,
+    add_projected_terms,
+    build_terms,
+    default_term,
+    legacy_aliases,
+    retag_courses,
+)
 from utils.visualizer import create_schedule_calendar, get_course_color_map
 from utils.time_utils import format_meeting_times
 
@@ -402,9 +410,11 @@ def render_clickable_calendar(schedule: Schedule, color_map: Dict[str, str], cha
 
 # Initialize per-user session and session manager
 current_session_id = init_user_session()
-terms = load_terms()
-_start = default_term(terms)
-manager = get_manager(current_session_id, _start.key if _start else None, legacy_aliases(terms))
+published_terms = load_terms()
+_start = default_term(published_terms)
+manager = get_manager(current_session_id, _start.key if _start else None, legacy_aliases(published_terms))
+# Later semesters the registrar has not published yet, planned from last year's catalog
+terms = add_projected_terms(published_terms, keep_keys=manager.get_known_terms())
 
 if st.session_state.get("persist_blocked"):
     if st.session_state.get("load_retryable"):
@@ -459,6 +469,8 @@ else:
     )
     selected_term = term_by_key[selected_term_code]
     selected_sem_name = selected_term.name
+    if selected_term.projected:
+        st.sidebar.caption(f"Projected from {selected_term.projected_from.name}'s classes.")
 
 # Synchronize manager's active semester and isolate catalog/schedules per semester
 if selected_term_code:
@@ -500,7 +512,8 @@ if st.sidebar.button("📥 Fetch Course Catalog", type="primary", use_container_
             with ScraperClient(term=selected_term.file_id) as client:
                 for code in selected_subject_codes:
                     # Check disk cache first
-                    cached = manager.get_cached_catalog(selected_term_code, code)
+                    # A projected semester reads (and fills) its source semester's cache
+                    cached = manager.get_cached_catalog(selected_term.catalog_key, code)
                     # Caches written before section details existed have none; refetch once.
                     if cached is not None and not any(s.details for c in cached for s in c.sections):
                         cached = None
@@ -510,14 +523,16 @@ if st.sidebar.button("📥 Fetch Course Catalog", type="primary", use_container_
                         try:
                             courses = client.fetch_courses(code, term=selected_term.file_id)
                             # The scraper tags courses with the file ID; sessions use the semester key
-                            courses = retag_courses(courses, selected_term_code)
+                            courses = retag_courses(courses, selected_term.catalog_key)
                             if courses:
-                                manager.cache_catalog(selected_term_code, code, courses)
+                                manager.cache_catalog(selected_term.catalog_key, code, courses)
                                 combined_courses.extend(courses)
                             else:
                                 fetch_errors.append(f"{code}: no courses returned")
                         except Exception as e:
                             fetch_errors.append(f"{code}: {e}")
+            if selected_term.projected:
+                combined_courses = retag_courses(combined_courses, selected_term_code)
             if fetch_errors:
                 for err in fetch_errors:
                     st.sidebar.error(f"⚠️ Error fetching {err}")
@@ -548,6 +563,24 @@ else:
     st.sidebar.info(f"No courses selected for {display_sem_name}. Search and add courses in **🔍 Catalog Browser**.")
 
 
+
+if selected_term is not None and selected_term.projected:
+    source_name = selected_term.projected_from.name
+    real_name = selected_term.name.replace(" (projected)", "")
+    if selected_term.key.removesuffix(PROJECTED_SUFFIX) in term_by_key:
+        st.warning(
+            f"**The registrar has now published {real_name}.** This is the plan you made before that, "
+            f"so its sections may no longer exist. Pick **{real_name}** in **Academic Semester** and "
+            f"build the real schedule there.",
+            icon="🔮",
+        )
+    else:
+        st.warning(
+            f"**{real_name} is not published by the registrar yet.** This planner uses **{source_name}**'s "
+            f"classes as a stand-in, so section numbers, times and instructors will change. Once the "
+            f"registrar lists {real_name}, pick it from **Academic Semester** and build the real schedule there.",
+            icon="🔮",
+        )
 
 # Main Area: 4 Interactive Tabs
 tab_catalog, tab_filters, tab_viewer, tab_saved = st.tabs([
