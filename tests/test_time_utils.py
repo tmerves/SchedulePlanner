@@ -158,3 +158,21 @@ def test_format_meeting_times_thursday_display():
     assert format_meeting_times([]) == "Arranged / Online"
     assert format_meeting_times(None) == "Arranged / Online"
 
+
+
+def _timed_section(section_id, session):
+    from models.schema import Section, SectionDetails
+    return Section(
+        section_id=section_id, course_id=f"C{section_id}", instructor="X",
+        meeting_times=parse_time_blocks("MW", "10:00 AM - 11:20 AM"),
+        details=SectionDetails(session=session) if session else None,
+    )
+
+
+def test_first_and_second_half_sessions_do_not_conflict():
+    from utils.time_utils import do_sections_conflict
+    assert not do_sections_conflict(_timed_section("1", "8W1"), _timed_section("2", "8W2"))
+    assert do_sections_conflict(_timed_section("1", "8W1"), _timed_section("2", "8W1"))
+    assert do_sections_conflict(_timed_section("1", "8W1"), _timed_section("2", "Semester Length"))
+    assert do_sections_conflict(_timed_section("1", "4W1"), _timed_section("2", "4W3"))
+    assert do_sections_conflict(_timed_section("1", None), _timed_section("2", "8W2"))
