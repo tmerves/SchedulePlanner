@@ -2,6 +2,8 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Set, Optional, Dict, Any
@@ -16,6 +18,8 @@ MAX_SAVED_SCHEDULES: int = 8
 # of schedules (memory) or walk a huge conflict tree (CPU). 1M steps is a few seconds at worst.
 MAX_COMPUTED_SCHEDULES: int = 500
 MAX_SOLVER_STEPS: int = 1_000_000
+# Course catalogs are refetched once their cache file is this old (seats change during registration)
+CATALOG_CACHE_TTL_SECONDS: float = 6 * 3600
 
 
 class ScheduleSessionManager:
@@ -177,7 +181,8 @@ class ScheduleSessionManager:
     def cache_catalog(self, term_code: str, subject_code: str, courses: List[Course]) -> None:
         """
         Saves parsed courses to data/cache/{term_code}_{subject_code}.json.
-        Ensures each course's term_code is properly tagged.
+        Ensures each course's term_code is properly tagged. The file is written under a temporary
+        name and renamed, so a session reading it at the same time never sees half a file.
         """
         if not courses:
             return
@@ -192,19 +197,36 @@ class ScheduleSessionManager:
                     sec.term_code = term_code
 
         serialized_courses = [self._course_to_json_data(course) for course in courses]
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(serialized_courses, f, indent=4, ensure_ascii=False)
+        tmp = filepath.with_name(f"{filepath.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(serialized_courses, f, indent=4, ensure_ascii=False)
+            os.replace(tmp, filepath)
+        finally:
+            tmp.unlink(missing_ok=True)
 
-    def get_cached_catalog(self, term_code: str, subject_code: str, force_refresh: bool = False) -> Optional[List[Course]]:
+    def get_cached_catalog(
+        self,
+        term_code: str,
+        subject_code: str,
+        force_refresh: bool = False,
+        max_age_seconds: Optional[float] = CATALOG_CACHE_TTL_SECONDS,
+    ) -> Optional[List[Course]]:
         """
-        Retrieves cached courses if the file exists on disk.
+        Retrieves cached courses if the file exists on disk and is newer than max_age_seconds
+        (None keeps it forever). Seat counts and instructors change during registration, so an
+        old copy is treated as missing and the caller fetches the subject again.
         Ensures term_code is set on retrieved Course objects.
         """
         if force_refresh:
             return None
 
         filepath = self.cache_dir / f"{term_code}_{subject_code}.json"
-        if not filepath.exists():
+        try:
+            age = time.time() - filepath.stat().st_mtime
+        except OSError:
+            return None
+        if max_age_seconds is not None and age > max_age_seconds:
             return None
         
         try:

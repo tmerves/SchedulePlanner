@@ -755,3 +755,23 @@ def test_search_schedules_is_bounded(monkeypatch):
     result = manager.search_schedules()
     assert len(result.schedules) == 100
     assert result.complete is False
+
+
+def test_catalog_cache_expires(tmp_path, mock_courses):
+    manager = ScheduleSessionManager(cache_dir=str(tmp_path / "cache"))
+    manager.cache_catalog("0009", "CS", mock_courses)
+    path = tmp_path / "cache" / "0009_CS.json"
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=60) is not None
+
+    old = path.stat().st_mtime - 3600
+    os.utime(path, (old, old))
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=60) is None
+    assert manager.get_cached_catalog("0009", "CS", max_age_seconds=None) is not None
+    assert path.exists()  # an expired copy is replaced by the next fetch, not deleted
+
+
+def test_catalog_cache_write_leaves_no_temp_files(tmp_path, mock_courses):
+    manager = ScheduleSessionManager(cache_dir=str(tmp_path / "cache"))
+    manager.cache_catalog("0009", "CS", mock_courses)
+    manager.cache_catalog("0009", "CS", mock_courses)
+    assert sorted(p.name for p in (tmp_path / "cache").iterdir()) == ["0009_CS.json"]
