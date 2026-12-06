@@ -149,16 +149,26 @@ class ScheduleSessionManager:
             "saved_schedules": [self._schedule_to_json_data(s) for s in state["saved_schedules"]],
         }
 
-    def _deserialize_semester(self, term_code: str, data: dict) -> None:
-        """Deserializes a dictionary into a specific semester's state."""
+    def _deserialize_semester(
+        self, term_code: str, data: dict, term_aliases: Optional[Dict[str, str]] = None
+    ) -> None:
+        """
+        Deserializes a dictionary into a specific semester's state.
+        Objects tagged with an old term code listed in term_aliases are retagged to term_code.
+        """
         self._ensure_term_exists(term_code)
+        aliases = term_aliases or {}
+
+        def needs_tag(value: Optional[str]) -> bool:
+            return term_code != "default" and (value is None or value in aliases)
+
         courses = {}
         for c_data in data.get("selected_courses", []):
             c_obj = self._course_from_dict(c_data)
-            if c_obj.term_code is None and term_code != "default":
+            if needs_tag(c_obj.term_code):
                 c_obj.term_code = term_code
             for sec in c_obj.sections:
-                if sec.term_code is None and term_code != "default":
+                if needs_tag(sec.term_code):
                     sec.term_code = term_code
             courses[c_obj.course_id] = c_obj
 
@@ -166,8 +176,11 @@ class ScheduleSessionManager:
         saved = []
         for s_data in data.get("saved_schedules", []):
             s_obj = self._schedule_from_dict(s_data)
-            if s_obj.term_code is None and term_code != "default":
+            if needs_tag(s_obj.term_code):
                 s_obj.term_code = term_code
+            for sec in s_obj.sections:
+                if needs_tag(sec.term_code):
+                    sec.term_code = term_code
             saved.append(s_obj)
 
         self._semesters[term_code] = {
@@ -525,13 +538,36 @@ class ScheduleSessionManager:
             "semesters": semesters_dict,
         }
 
-    def import_state(self, state: dict, term_code: Optional[str] = None) -> None:
+    def import_state(
+        self,
+        state: dict,
+        term_code: Optional[str] = None,
+        term_aliases: Optional[Dict[str, str]] = None,
+    ) -> None:
         """
         Loads a dict produced by export_state (or any older layout) into this manager.
         Unknown keys are ignored and missing metadata is accepted.
+        term_aliases maps old semester codes to current ones (registrar file IDs to semester
+        keys); semesters, the active semester and every stored course and schedule are renamed.
         """
         if not isinstance(state, dict):
             raise ValueError("Session state must be a JSON object")
+        aliases = term_aliases or {}
+        if aliases:
+            state = dict(state)
+            if isinstance(state.get("semesters"), dict):
+                renamed: Dict[str, Any] = {}
+                for term, term_data in state["semesters"].items():
+                    new_term = aliases.get(term, term)
+                    # A semester already saved under its new name wins over its old copy
+                    if new_term in renamed and term in aliases:
+                        continue
+                    renamed[new_term] = term_data
+                state["semesters"] = renamed
+            if state.get("active_term") in aliases:
+                state["active_term"] = aliases[state["active_term"]]
+            if state.get("term_code") in aliases:
+                state["term_code"] = aliases[state["term_code"]]
 
         created = state.get("created_at")
         last = state.get("last_active")
@@ -548,14 +584,14 @@ class ScheduleSessionManager:
                 if term == "default" and self._active_term_code != "default" and (self._active_term_code not in state["semesters"] or not state["semesters"][self._active_term_code]["selected_courses"]):
                     target_term = self._active_term_code
                 if term_code is None or target_term == term_code:
-                    self._deserialize_semester(target_term, term_data)
+                    self._deserialize_semester(target_term, term_data, term_aliases=aliases)
             if term_code is None and "active_term" in state and state["active_term"] != "default":
                 self._active_term_code = state["active_term"]
                 self._ensure_term_exists(self._active_term_code)
         elif "selected_courses" in state:
             # Legacy flat format or single semester file
             target_term = term_code or state.get("term_code") or self._active_term_code
-            self._deserialize_semester(target_term, state)
+            self._deserialize_semester(target_term, state, term_aliases=aliases)
             if self._active_term_code == "default" and target_term != "default":
                 self._active_term_code = target_term
 
